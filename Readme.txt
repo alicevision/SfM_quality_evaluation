@@ -9,14 +9,14 @@ Those datasets can be used to evaluate the SfM camera trajectory quality found b
 Usage
 -----------------------------
 
-1. Update the OPENMVG_SFM_BIN and OPENMVG_GLOBAL_SFM_BIN directory path in EvaluationLauncher.py
-   - Use full path (linux user must use /home/user/...)
-   
-2. Launch the benchmark evaluation
-$ python EvaluationLauncher.py ./GT_DATASET ./GT_DATASET_out
+1. Launch the benchmark evaluation, with the folder of the AliceVision executables:
+$ python EvaluationLauncher.py -s [...]/install/bin -i ./Benchmarking_Camera_Calibration_2008 -o ./reconstructions -r ./results.json
 
-3. Look to results
-  - open ExternalCalib_Report.html files in ./GT_DATASET_out
+   Add -v to show the output of the executables, or -l N to only run the first N datasets.
+
+2. Look at the results
+  - errors and computation times of all the datasets are in results.json
+  - open the stats/ExternalCalib_Report.html file of each dataset in ./reconstructions
 
 -----------------------------
 "dense multi-view stereo"

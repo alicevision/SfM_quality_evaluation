@@ -1,183 +1,192 @@
-#!/usr/bin/python
-#! -*- encoding: utf-8 -*-
+#!/usr/bin/env python3
 
-#import commands
+import argparse
+import json
+import logging
 import os
 import subprocess
 import sys
-import argparse
-import json
 import time
 
-def ensure_dir(f):
-    d = os.path.dirname(f)
-    if not os.path.exists(d):
-        os.makedirs(d)
+# Same descriptor as the photogrammetry template
+DESCRIBER_TYPE = "dspsift"
 
-# Configure arguments parser
+STATISTICS = ("Baseline error statistics", "Angular error statistics")
+STATISTICS_VALUES = ("min", "mean", "median", "max")
 
-parser = argparse.ArgumentParser(description='Run AliceVision SfM on several datasets to evaluate the precision according to a ground truth.')
-parser.add_argument('-s', '--software', required=True, help='AliceVision SfM software folder ( like [...]/build/software/SfM)', metavar='SOFTWARE_PATH')
-parser.add_argument('-i', '--input', required='True', help='Input datasets folder (he should contains folder where there is in each images/, gt_dense_cameras/ and K.txt)', metavar='DATASETS_PATH')
-parser.add_argument('-o', '--output', default='reconstructions', help='Output folder (it will contains features, matches and reconstructions for each datasets)', metavar='RECONSTRUCTIONS_PATH')
-parser.add_argument('-r', '--result', default='results.json', help='File to store the results', metavar='RESULT_FILE.json')
-parser.add_argument('-l', '--limit', default=-1, type=int, help='Limit the number of reconstructions to perform')
-parser.add_argument('-v', '--verbose', help='Verbose output', action='store_true')
 
-args = parser.parse_args()
+def run_step(software_dir, name, arguments, output=subprocess.DEVNULL):
+    """
+    Run an AliceVision executable. Exit with its return code if it fails.
+    Return the elapsed time in seconds.
+    """
+    command = [os.path.join(software_dir, "aliceVision_" + name)] + [str(a) for a in arguments]
+    logging.info(". %s", name)
+    logging.info(" ".join(command))
 
-logHandler = sys.stdout if args.verbose else open(os.devnull, 'w')
+    start_time = time.time()
+    return_code = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT).returncode
+    if return_code != 0:
+        logging.error("The following command exited with non-zero exit status (%d):\n%s", return_code, " ".join(command))
+        # A negative value is the signal which killed the process: use the shell convention
+        sys.exit(return_code if return_code > 0 else 128 - return_code)
 
-ALICEVISION_SFM_BIN = args.software
-if not (os.path.exists(ALICEVISION_SFM_BIN)):
-  print("/!\ Please update the ALICEVISION_SFM_BIN to the aliceVision_Build/software/SfM/ path.")
-  print("Invalid path : " + ALICEVISION_SFM_BIN)
-  sys.exit(1)
+    return time.time() - start_time
 
-input_eval_dir = args.input
-output_eval_dir = args.output
 
-# Run for each dataset of the input eval dir perform
-#  . intrinsic setup
-#  . compute features
-#  . compute matches
-#  . compute camera motion
-#  . perform quality evaluation regarding ground truth camera trajectory
+def parse_statistics(log_path):
+    """
+    Read the error statistics in the log of qualityEvaluation.
+    Each block is a title line followed by lines such as "min: 0.1".
+    """
+    result = {}
+    values = None
+    with open(log_path) as log_file:
+        for line in log_file:
+            title = next((t for t in STATISTICS if t in line), None)
+            if title:
+                values = result[title] = {}
+                continue
 
-result_folder = {}
+            key, _, value = line.strip().partition(":")
+            if values is not None and key in STATISTICS_VALUES:
+                values[key] = float(value)
+            else:
+                values = None
 
-for directory in os.listdir(input_eval_dir)[:args.limit]:
+    return result
 
-  print (directory)
-  matches_dir = os.path.join(output_eval_dir, directory, "matching")
 
-  ensure_dir(matches_dir)
-  time_folder = {}
+def evaluate_dataset(software_dir, dataset_dir, output_dir, output):
+    """
+    Reconstruct the cameras of a dataset and compare them to the ground truth.
+    The steps are the ones of the AliceVision photogrammetry template.
+    Image matching is not needed: on such small datasets, all the image pairs are matched.
+    """
+    matches_dir = os.path.join(output_dir, "matching")
+    pairs_dir = os.path.join(output_dir, "relativePoses")
+    stats_dir = os.path.join(output_dir, "stats")
+    for directory in (matches_dir, pairs_dir, stats_dir):
+        os.makedirs(directory, exist_ok=True)
 
-  with open(input_eval_dir + "/" + directory + "/intrinsics.json") as f:
-    jsonContent = f.read()
-    intrinsics = json.loads(jsonContent)
+    camera_init = os.path.join(matches_dir, "cameraInit.sfm")
+    tracks = os.path.join(output_dir, "tracksFile.json")
+    bootstrap = os.path.join(output_dir, "bootstrap.sfm")
+    sfm_data = os.path.join(output_dir, "sfmData.sfm")
+    evaluation_log = os.path.join(stats_dir, "evaluation.log")
 
-  print (". cameraInit")
-  command = ALICEVISION_SFM_BIN + "/aliceVision_cameraInit"
-  command = command + " --imageFolder " + input_eval_dir + "/" + directory + "/images/"
-  command = command + " -o " + matches_dir + "/" + "cameraInit.sfm"
-  command = command + " --defaultFocalLength " + "\"" + str(intrinsics["focalLength"]) + "\""
-  command = command + " --defaultFocalRatio " + "\"" + str(intrinsics["focalRatio"]) + "\""
-  command = command + " --defaultOffsetX " + "\"" + str(intrinsics["offsetX"]) + "\""
-  command = command + " --defaultOffsetY " + "\"" + str(intrinsics["offsetY"]) + "\""
-  command = command + " --defaultCameraModel pinhole" # force pinhole camera
-  command = command + " --sensorDatabase \"\""
-  command = command + " --viewIdMethod filename"
-  start_time = time.time()
-  print(str(command))
-  proc = subprocess.Popen((str(command)), shell=True, stdout=logHandler, stderr=logHandler)
-  if proc.wait() != 0:
-    print ("Error! The following command exited with non-zero exit status (" + str(proc.returncode) + "):")
-    print (command)
-    sys.exit(proc.returncode)
-  time_folder['image_listing'] = time.time() - start_time
+    with open(os.path.join(dataset_dir, "intrinsics.json")) as f:
+        intrinsics = json.load(f)
 
-  print (". featureExtraction")
-  command = ALICEVISION_SFM_BIN + "/aliceVision_featureExtraction"
-  command = command + " -i " + matches_dir + "/cameraInit.sfm"
-  command = command + " -o " + matches_dir
-  command = command + " --describerPreset low --maxThreads 1 --forceCpuExtraction 1"
-  start_time = time.time()
-  print(str(command))
-  proc = subprocess.Popen((str(command)), shell=True, stdout=logHandler, stderr=logHandler)
-  if proc.wait() != 0:
-    print ("Error! The following command exited with non-zero exit status (" + str(proc.returncode) + "):")
-    print (command)
-    sys.exit(proc.returncode)
-  time_folder['compute_features'] = time.time() - start_time
+    times = {}
 
-  print (". featureMatching")
-  command = ALICEVISION_SFM_BIN + "/aliceVision_featureMatching"
-  command = command + " -i " + matches_dir + "/cameraInit.sfm"
-  command = command + " -f " + matches_dir
-  command = command + " -o " + matches_dir
-  start_time = time.time()
-  print(str(command))
-  proc = subprocess.Popen((str(command)), shell=True, stdout=logHandler, stderr=logHandler)
-  if proc.wait() != 0:
-    print ("Error! The following command exited with non-zero exit status (" + str(proc.returncode) + "):")
-    print (command)
-    sys.exit(proc.returncode)
-  time_folder['compute_matches'] = time.time() - start_time
+    times["image_listing"] = run_step(software_dir, "cameraInit", [
+        "--imageFolder", os.path.join(dataset_dir, "images"),
+        "--output", camera_init,
+        "--defaultFocalLength", intrinsics["focalLength"],
+        "--defaultFocalRatio", intrinsics["focalRatio"],
+        "--defaultOffsetX", intrinsics["offsetX"],
+        "--defaultOffsetY", intrinsics["offsetY"],
+        "--defaultCameraModel", "pinhole",  # force pinhole camera
+        "--sensorDatabase", "",
+        "--viewIdMethod", "filename",
+    ], output)
 
-  print (". incrementalSfM")
-  outSfM = os.path.join(output_eval_dir, directory, "sfmData.sfm")
-  command = ALICEVISION_SFM_BIN + "/aliceVision_incrementalSfM"
-  command = command + " -i " + matches_dir + "/cameraInit.sfm"
-  command = command + " -f " + matches_dir
-  command = command + " -m " + matches_dir
-  command = command + " -o " + outSfM
-  command = command + " --lockAllIntrinsics 1"  # Do not refine intrinsics
-  start_time = time.time()
-  print(str(command))
-  proc = subprocess.Popen((str(command)), shell=True, stdout=logHandler, stderr=logHandler)
-  if proc.wait() != 0:
-    print ("Error! The following command exited with non-zero exit status (" + str(proc.returncode) + "):")
-    print (command)
-    sys.exit(proc.returncode)
-  time_folder['compute_camera'] = time.time() - start_time
+    times["compute_features"] = run_step(software_dir, "featureExtraction", [
+        "--input", camera_init,
+        "--output", matches_dir,
+        "--describerTypes", DESCRIBER_TYPE,
+        "--describerPreset", "low",
+        "--maxThreads", 1,
+        "--forceCpuExtraction", 1,
+    ], output)
 
-  print (". qualityEvaluation")
-  # gt_camera_file = os.path.join(input_eval_dir, directory, "gt.abc")
-  gt_camera_file = os.path.join(input_eval_dir, directory)
-  outStatistics_dir = os.path.join(output_eval_dir, directory, "stats")
-  command = ALICEVISION_SFM_BIN + "/aliceVision_qualityEvaluation"
-  command = command + " --groundTruthPath " + gt_camera_file
-  command = command + " -i " + outSfM
-  command = command + " -o " + outStatistics_dir
-  start_time = time.time()
-  print(str(command))
-  proc = subprocess.Popen((str(command)), shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-  if proc.wait() != 0:
-    print ("Error! The following command exited with non-zero exit status (" + str(proc.returncode) + "):")
-    print (command)
-    sys.exit(proc.returncode)
+    times["compute_matches"] = run_step(software_dir, "featureMatching", [
+        "--input", camera_init,
+        "--featuresFolders", matches_dir,
+        "--output", matches_dir,
+        "--describerTypes", DESCRIBER_TYPE,
+    ], output)
 
-  time_folder['quality_evaluation'] = time.time() - start_time
+    times["build_tracks"] = run_step(software_dir, "tracksBuilding", [
+        "--input", camera_init,
+        "--featuresFolders", matches_dir,
+        "--matchesFolders", matches_dir,
+        "--output", tracks,
+        "--describerTypes", DESCRIBER_TYPE,
+        "--filterTrackForks", 0,
+    ], output)
 
-  print(outStatistics_dir + "/evaluation.log")
-  result = {}
-  evalog = open(outStatistics_dir + "/evaluation.log", "w")
-  line = proc.stdout.readline().decode()
-  evalog.write(line)
-  while line != '':
-    if 'Baseline error statistics' in line:
-      basestats = {}
-      line = proc.stdout.readline().decode()
-      evalog.write(line)
-      for loop in range(0,4):
-        v = line.strip().split(':')
-        basestats[v[0]] = float(v[1])
-        line = proc.stdout.readline().decode()
-        evalog.write(line)
-      result['Baseline error statistics'] = basestats
-    if 'Angular error statistics' in line:
-      basestats = {}
-      line = proc.stdout.readline().decode()
-      evalog.write(line)
-      for loop in range(0,4):
-        v = line.strip().split(':')
-        basestats[v[0]] = float(v[1])
-        line = proc.stdout.readline().decode()
-        evalog.write(line)
-      result['Angular error statistics'] = basestats
-    line = proc.stdout.readline().decode()
-    evalog.write(line)
+    times["estimate_relative_poses"] = run_step(software_dir, "relativePoseEstimating", [
+        "--input", camera_init,
+        "--tracksFilename", tracks,
+        "--output", pairs_dir,
+        "--minInliers", 100,
+    ], output)
 
-  evalog.close()
+    times["bootstrap_sfm"] = run_step(software_dir, "sfmBootstrapping", [
+        "--input", camera_init,
+        "--tracksFilename", tracks,
+        "--pairs", pairs_dir,
+        "--method", "classic",
+        "--output", bootstrap,
+    ], output)
 
-  result['time'] = time_folder
-  result_folder[directory] = result
+    times["expand_sfm"] = run_step(software_dir, "sfmExpanding", [
+        "--input", bootstrap,
+        "--tracksFilename", tracks,
+        "--output", sfm_data,
+        "--lockAllIntrinsics", 1,  # do not refine intrinsics
+    ], output)
 
-with open(args.result, 'w') as savejson:
-    json.dump(result_folder, savejson, sort_keys=True, indent=4, separators=(',',':'))
+    with open(evaluation_log, "w") as log_file:
+        times["quality_evaluation"] = run_step(software_dir, "qualityEvaluation", [
+            "--groundTruthPath", dataset_dir,
+            "--input", sfm_data,
+            "--output", stats_dir,
+        ], log_file)
 
-print(json.dumps(result_folder, sort_keys=True, indent=4, separators=(',',':')))
+    result = parse_statistics(evaluation_log)
+    for title in STATISTICS:
+        if set(result.get(title, {})) != set(STATISTICS_VALUES):
+            logging.error("'%s' not found in %s", title, evaluation_log)
+            sys.exit(1)
 
-sys.exit(0)
+    result["time"] = times
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Run AliceVision SfM on several datasets to evaluate the precision according to a ground truth.")
+    parser.add_argument("-s", "--software", required=True, help="Folder of the AliceVision executables (like [...]/install/bin)", metavar="SOFTWARE_PATH")
+    parser.add_argument("-i", "--input", required=True, help="Input datasets folder (each dataset is a folder with images/, gt_dense_cameras/ and intrinsics.json)", metavar="DATASETS_PATH")
+    parser.add_argument("-o", "--output", default="reconstructions", help="Output folder (it will contain features, matches and reconstructions for each dataset)", metavar="RECONSTRUCTIONS_PATH")
+    parser.add_argument("-r", "--result", default="results.json", help="File to store the results", metavar="RESULT_FILE.json")
+    parser.add_argument("-l", "--limit", default=-1, type=int, help="Limit the number of reconstructions to perform (negative: no limit)")
+    parser.add_argument("-v", "--verbose", help="Show the output of the executables", action="store_true")
+    args = parser.parse_args()
+
+    logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stdout)
+
+    if not os.path.isdir(args.software):
+        logging.error("Invalid path to the AliceVision executables: %s", args.software)
+        sys.exit(1)
+
+    datasets = sorted(os.listdir(args.input))
+    if args.limit >= 0:
+        datasets = datasets[:args.limit]
+
+    output = None if args.verbose else subprocess.DEVNULL
+    results = {}
+    for dataset in datasets:
+        logging.info(dataset)
+        results[dataset] = evaluate_dataset(args.software, os.path.join(args.input, dataset), os.path.join(args.output, dataset), output)
+
+    content = json.dumps(results, sort_keys=True, indent=4, separators=(",", ":"))
+    with open(args.result, "w") as result_file:
+        result_file.write(content)
+    logging.info(content)
+
+
+if __name__ == "__main__":
+    main()
